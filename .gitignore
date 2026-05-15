@@ -1,6 +1,32 @@
+# ROS2
 build/
 install/
 log/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Virtual env
+venv/
+.env
+
+# Models
 *.pt
+
+# Bag files
 bag/
+
+# VSCode
 .vscode/
+
+# JetBrains
+.idea/
+
+# System
+.DS_Store
+
+3.jpg
+agnet.py

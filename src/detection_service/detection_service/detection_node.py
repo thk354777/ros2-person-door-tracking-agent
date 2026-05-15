@@ -1,291 +1,761 @@
+import os
+import io
+import cv2
+import time
+import math
+import queue
+import threading
+import numpy as np
+
 import rclpy
+
+from pathlib import Path
+
 from rclpy.node import Node
+from rclpy.executors import MultiThreadedExecutor
+from rclpy.callback_groups import ReentrantCallbackGroup
+
 from sensor_msgs.msg import Image, CameraInfo
+
 from cv_bridge import CvBridge
-from message_filters import Subscriber, ApproximateTimeSynchronizer
+
+from message_filters import Subscriber
+from message_filters import ApproximateTimeSynchronizer
 
 from robot_interfaces.srv import DetectScene
 
-import cv2
-import numpy as np
+from PIL import Image as PILImage
 
+# =========================================================
+# GEMINI
+# =========================================================
+
+from google import genai
+from google.genai import types
+
+from dotenv import load_dotenv
+import os
+
+load_dotenv()
+
+
+# =========================================================
+# NODE
+# =========================================================
 
 class DetectionServiceNode(Node):
+
     def __init__(self):
+
         super().__init__('detection_service_node')
+
+        self.get_logger().info("Starting Detection Node...")
+
+        self.callback_group = ReentrantCallbackGroup()
 
         self.bridge = CvBridge()
 
-        # เก็บภาพล่าสุดไว้ใช้เมื่อ service ถูกเรียก
+        # =====================================================
+        # CACHE
+        # =====================================================
+
         self.latest_rgb = None
         self.latest_depth = None
+
+        self.latest_persons = []
+        self.latest_doors = []
+
+        self._data_lock = threading.Lock()
+
+        # =====================================================
+        # CAMERA INTRINSICS
+        # =====================================================
+
         self.latest_fx = None
         self.latest_fy = None
         self.latest_cx = None
         self.latest_cy = None
 
-        # Subscribe RGB + Depth + CameraInfo แบบ synchronized
-        # self.rgb_sub = Subscriber(self, Image, '/rgb_image')
-        # self.depth_sub = Subscriber(self, Image, '/depth_image')
-        self.rgb_sub = Subscriber(self, Image, '/camera/color/image_raw')
-        self.depth_sub = Subscriber(self, Image, '/camera/depth/image_rect_raw')
+        # =====================================================
+        # GEMINI
+        # =====================================================
 
-        # sync RGB + Depth
+        api_key = os.getenv("GEMINI_API_KEY")
+
+        if api_key is None:
+
+            self.get_logger().warn(
+                "GEMINI_API_KEY not found -> behavior = unknown"
+            )
+
+            self.use_gemini = False
+
+        else:
+
+            self.gemini_client = genai.Client(
+                api_key=api_key
+            )
+
+            self.use_gemini = True
+
+            self.get_logger().info("Gemini client ready")
+
+        # =====================================================
+        # BEHAVIOR CACHE
+        # =====================================================
+
+        self.last_behavior = "unknown"
+
+        self.last_agent_time = 0.0
+
+        self.agent_interval = 5.0
+
+        self.is_agent_running = False
+
+        self._behavior_lock = threading.Lock()
+
+        # =====================================================
+        # LOAD YOLO
+        # =====================================================
+
+        self._load_model()
+
+        # =====================================================
+        # IMAGE SYNC
+        # =====================================================
+
+        self.rgb_sub = Subscriber(
+            self,
+            Image,
+            '/camera/color/image_raw'
+        )
+
+        self.depth_sub = Subscriber(
+            self,
+            Image,
+            '/camera/depth/image_rect_raw'
+        )
+
         self.ts = ApproximateTimeSynchronizer(
             [self.rgb_sub, self.depth_sub],
             queue_size=10,
             slop=0.1
         )
-        self.ts.registerCallback(self.sync_callback)
 
-        # Subscribe CameraInfo แยก (ค่าไม่เปลี่ยนบ่อย)
-        self.info_sub = self.create_subscription(
-            CameraInfo,
-            '/camera/camera/depth/camera_info',
-            self.info_callback,
-            10
+        self.ts.registerCallback(
+            self.sync_callback
         )
 
-        # สร้าง Service Server
+        # =====================================================
+        # CAMERA INFO
+        # =====================================================
+
+        self.info_sub = self.create_subscription(
+            CameraInfo,
+            '/camera/depth/camera_info',
+            self.info_callback,
+            10,
+            callback_group=self.callback_group
+        )
+
+        # =====================================================
+        # SERVICE
+        # =====================================================
+
         self.srv = self.create_service(
             DetectScene,
             'detect_scene',
-            self.handle_detect
+            self.handle_detect,
+            callback_group=self.callback_group
         )
 
-        # โหลด YOLO (ใช้ OpenCV DNN หรือ YOLOv8)
-        self._load_model()
+        # =====================================================
+        # RESULT IMAGE
+        # =====================================================
 
-        self.get_logger().info('Detection Service Node started')
+        self.image_pub = self.create_publisher(
+            Image,
+            '/detection/image_result',
+            10
+        )
 
-        #for cvshow
-        self.image_pub = self.create_publisher(Image, '/detection/image_result', 10)
+        self.get_logger().info(
+            "Detection Node Started"
+        )
 
+    # =========================================================
+    # LOAD MODELS
+    # =========================================================
 
     def _load_model(self):
-        """โหลด YOLO model สำหรับตรวจจับ person และ door"""
+
         try:
-            # ใช้ YOLOv8 ผ่าน ultralytics
+
             from ultralytics import YOLO
-            self.model = YOLO('yolov8n.pt')  # nano model (เร็ว)
+
+            ROOT_DIR = Path.home() / "ros2-person-door-tracking-agent"
+
+            yolo_path = str(ROOT_DIR / "yolov8n.pt")
+
+            door_path = str(ROOT_DIR / "doors.pt")
+
+            self.get_logger().info(
+                f"YOLO PATH: {yolo_path}"
+            )
+
+            self.get_logger().info(
+                f"DOOR PATH: {door_path}"
+            )
+
+            self.general_model = YOLO(yolo_path)
+
+            self.get_logger().info(
+                "Loaded yolov8n.pt"
+            )
+
+            self.door_model = YOLO(door_path)
+
+            self.get_logger().info(
+                "Loaded doors.pt"
+            )
+
             self.use_ultralytics = True
-            self.get_logger().info('Loaded YOLOv8 model')
-        except ImportError:
+
+            self.get_logger().info(
+                "YOLO READY"
+            )
+
+        except Exception as e:
+
             self.use_ultralytics = False
-            self.get_logger().warn('ultralytics not found, using color-based fallback detection')
+
+            self.get_logger().error(
+                f"Model Load Error: {repr(e)}"
+            )
+
+    # =========================================================
+    # SYNC CALLBACK
+    # =========================================================
 
     def sync_callback(self, rgb_msg, depth_msg):
-        """รับและเก็บภาพล่าสุด"""
-        self.latest_rgb = self.bridge.imgmsg_to_cv2(rgb_msg, desired_encoding='bgr8')
-        self.latest_depth = self.bridge.imgmsg_to_cv2(depth_msg, desired_encoding='passthrough')
+
+        try:
+
+            rgb_image = self.bridge.imgmsg_to_cv2(
+                rgb_msg,
+                desired_encoding='bgr8'
+            )
+
+            depth_image = self.bridge.imgmsg_to_cv2(
+                depth_msg,
+                desired_encoding='passthrough'
+            )
+
+            with self._data_lock:
+
+                self.latest_rgb = rgb_image.copy()
+
+                self.latest_depth = depth_image.copy()
+
+            if self.use_ultralytics:
+
+                persons, doors = self.detect_with_yolo(
+                    rgb_image
+                )
+
+                with self._data_lock:
+
+                    self.latest_persons = persons
+
+                    self.latest_doors = doors
+
+            # =================================================
+            # DRAW
+            # =================================================
+
+            draw_img = rgb_image.copy()
+
+            with self._data_lock:
+
+                persons_draw = list(self.latest_persons)
+
+                doors_draw = list(self.latest_doors)
+
+            # =================================================
+            # PERSONS
+            # =================================================
+
+            for p in persons_draw:
+
+                x1, y1, x2, y2 = p['box']
+
+                cv2.rectangle(
+                    draw_img,
+                    (x1, y1),
+                    (x2, y2),
+                    (0, 255, 0),
+                    2
+                )
+
+                label = f"{p['behavior']}"
+
+                cv2.putText(
+                    draw_img,
+                    label,
+                    (x1, y1 - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (0, 255, 0),
+                    2
+                )
+
+            # =================================================
+            # DOORS
+            # =================================================
+
+            for d in doors_draw:
+
+                x1, y1, x2, y2 = d['box']
+
+                cv2.rectangle(
+                    draw_img,
+                    (x1, y1),
+                    (x2, y2),
+                    (255, 0, 0),
+                    2
+                )
+
+                cv2.putText(
+                    draw_img,
+                    "door",
+                    (x1, y1 - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (255, 0, 0),
+                    2
+                )
+
+            self.image_pub.publish(
+                self.bridge.cv2_to_imgmsg(
+                    draw_img,
+                    encoding='bgr8'
+                )
+            )
+
+        except Exception as e:
+
+            self.get_logger().error(
+                f"sync_callback error: {repr(e)}"
+            )
+
+    # =========================================================
+    # GEMINI
+    # =========================================================
+
+    def run_pose_classifier(self, crop_bgr):
+
+        if not self.use_gemini:
+            return "unknown"
+
+        now = time.time()
+
+        with self._behavior_lock:
+
+            if (now - self.last_agent_time) < self.agent_interval:
+                return self.last_behavior
+
+            if self.is_agent_running:
+                return self.last_behavior
+
+            self.is_agent_running = True
+
+        thread = threading.Thread(
+            target=self._pose_worker,
+            args=(crop_bgr.copy(), now),
+            daemon=True
+        )
+
+        thread.start()
+
+        return self.last_behavior
+
+    # =========================================================
+    # GEMINI WORKER
+    # =========================================================
+
+    def _pose_worker(self, crop_bgr, invoke_time):
+
+        try:
+
+            if crop_bgr is None:
+                return
+
+            if crop_bgr.size == 0:
+                return
+
+            crop_rgb = cv2.cvtColor(
+                crop_bgr,
+                cv2.COLOR_BGR2RGB
+            )
+
+            crop_rgb = cv2.resize(
+                crop_rgb,
+                (224, 224)
+            )
+
+            img_byte_arr = io.BytesIO()
+
+            PILImage.fromarray(crop_rgb).save(
+                img_byte_arr,
+                format='PNG'
+            )
+
+            image_bytes = img_byte_arr.getvalue()
+
+            image_part = types.Part.from_bytes(
+                data=image_bytes,
+                mime_type='image/png'
+            )
+
+            response = self.gemini_client.models.generate_content(
+                model='gemini-3.1-flash-lite',
+                contents=[
+                    (
+                        "Analyze the person pose carefully.\n"
+                        "Answer ONLY one word:\n"
+                        "standing\n"
+                        "or\n"
+                        "sitting"
+                    ),
+                    image_part
+                ]
+            )
+
+            text = response.text.strip().lower()
+
+            behavior = "unknown"
+
+            if "standing" in text:
+                behavior = "standing"
+
+            elif "sitting" in text:
+                behavior = "sitting"
+
+            with self._behavior_lock:
+
+                self.last_behavior = behavior
+
+                self.last_agent_time = invoke_time
+
+            self.get_logger().info(
+                f"[PoseClassifier] {behavior}"
+            )
+
+        except Exception as e:
+
+            self.get_logger().error(
+                f"Pose worker error: {repr(e)}"
+            )
+
+        finally:
+
+            with self._behavior_lock:
+
+                self.is_agent_running = False
+
+    # =========================================================
+    # YOLO DETECTION
+    # =========================================================
+
+    def detect_with_yolo(self, rgb_image):
+
+        persons = []
+
+        doors = []
+
+        try:
+
+            # =================================================
+            # PERSON
+            # =================================================
+
+            results = self.general_model(
+                rgb_image,
+                conf=0.2,
+                verbose=False
+            )[0]
+
+            for box in results.boxes:
+
+                cls_id = int(box.cls[0])
+
+                class_name = self.general_model.names[
+                    cls_id
+                ]
+
+                if class_name != 'person':
+                    continue
+
+                x1, y1, x2, y2 = map(
+                    int,
+                    box.xyxy[0]
+                )
+
+                crop = rgb_image[
+                    y1:y2,
+                    x1:x2
+                ]
+
+                behavior = self.run_pose_classifier(
+                    crop
+                )
+
+                persons.append({
+                    'cx': (x1 + x2) // 2,
+                    'cy': (y1 + y2) // 2,
+                    'box': (x1, y1, x2, y2),
+                    'behavior': behavior,
+                    'area': (
+                        (x2 - x1)
+                        * (y2 - y1)
+                    )
+                })
+
+            # =================================================
+            # DOOR
+            # =================================================
+
+            door_results = self.door_model(
+                rgb_image,
+                conf=0.4,
+                verbose=False
+            )[0]
+
+            for box in door_results.boxes:
+
+                x1, y1, x2, y2 = map(
+                    int,
+                    box.xyxy[0]
+                )
+
+                doors.append({
+                    'cx': (x1 + x2) // 2,
+                    'cy': (y1 + y2) // 2,
+                    'box': (x1, y1, x2, y2),
+                    'area': (
+                        (x2 - x1)
+                        * (y2 - y1)
+                    )
+                })
+
+            self.get_logger().info(
+                f"Persons={len(persons)} | Doors={len(doors)}"
+            )
+
+        except Exception as e:
+
+            self.get_logger().error(
+                f"YOLO error: {repr(e)}"
+            )
+
+        persons = sorted(
+            persons,
+            key=lambda x: x['area'],
+            reverse=True
+        )
+
+        doors = sorted(
+            doors,
+            key=lambda x: x['area'],
+            reverse=True
+        )
+
+        return persons, doors
+
+    # =========================================================
+    # SERVICE HANDLER
+    # =========================================================
+
+    def handle_detect(self, request, response):
+
+        with self._data_lock:
+
+            persons = list(self.latest_persons)
+
+            doors = list(self.latest_doors)
+
+            depth = (
+                self.latest_depth.copy()
+                if self.latest_depth is not None
+                else None
+            )
+
+        # =====================================================
+        # PERSON
+        # =====================================================
+
+        if persons:
+
+            p = persons[0]
+
+            response.person_detected = True
+
+            response.person_behavior = p['behavior']
+
+            X, Y, Z = self.pixel_to_3d(
+                p['cx'],
+                p['cy'],
+                depth
+            )
+
+            if X is not None:
+
+                response.person_x = float(X)
+                response.person_y = float(Y)
+                response.person_z = float(Z)
+
+            else:
+
+                response.person_x = 0.0
+                response.person_y = 0.0
+                response.person_z = 0.0
+
+        else:
+
+            response.person_detected = False
+
+            response.person_behavior = ""
+
+            response.person_x = 0.0
+            response.person_y = 0.0
+            response.person_z = 0.0
+
+        # =====================================================
+        # DOOR
+        # =====================================================
+
+        if doors:
+
+            d = doors[0]
+
+            response.door_detected = True
+
+            X, Y, Z = self.pixel_to_3d(
+                d['cx'],
+                d['cy'],
+                depth
+            )
+
+            if X is not None:
+
+                response.door_x = float(X)
+                response.door_y = float(Y)
+                response.door_z = float(Z)
+
+            else:
+
+                response.door_x = 0.0
+                response.door_y = 0.0
+                response.door_z = 0.0
+
+        else:
+
+            response.door_detected = False
+
+            response.door_x = 0.0
+            response.door_y = 0.0
+            response.door_z = 0.0
+
+        # =====================================================
+        # STATUS
+        # =====================================================
+
+        response.status_message = (
+            f"persons={len(persons)}, "
+            f"doors={len(doors)}"
+        )
+
+        return response
+
+    # =========================================================
+    # CAMERA INFO
+    # =========================================================
 
     def info_callback(self, msg):
-        """รับ camera intrinsics"""
+
         self.latest_fx = msg.k[0]
         self.latest_fy = msg.k[4]
         self.latest_cx = msg.k[2]
         self.latest_cy = msg.k[5]
 
+    # =========================================================
+    # PIXEL -> 3D
+    # =========================================================
+
     def pixel_to_3d(self, u, v, depth_image):
-        """แปลง pixel (u,v) เป็น 3D coordinate (เมตร)"""
+
         if self.latest_fx is None:
-            # ใช้ค่า default ของ RealSense D435
-            fx, fy = 615.0, 615.0
-            cx, cy = 320.0, 240.0
-        else:
-            fx = self.latest_fx
-            fy = self.latest_fy
-            cx = self.latest_cx
-            cy = self.latest_cy
+            return None, None, None
+
+        if depth_image is None:
+            return None, None, None
 
         h, w = depth_image.shape
-        u = max(0, min(u, w - 1))
-        v = max(0, min(v, h - 1))
+
+        u = int(np.clip(u, 0, w - 1))
+        v = int(np.clip(v, 0, h - 1))
 
         depth = float(depth_image[v, u])
-        if depth == 0:
-            # หาค่า depth จากบริเวณรอบๆ
-            region = depth_image[max(0, v-5):v+5, max(0, u-5):u+5]
-            valid = region[region > 0]
-            if len(valid) == 0:
-                return None, None, None
-            depth = float(np.median(valid))
 
-        Z = depth / 1000.0  # mm → m
-        X = (u - cx) * Z / fx
-        Y = (v - cy) * Z / fy
-        return X, Y, Z
+        if depth <= 0:
+            return None, None, None
 
-    def detect_with_yolo(self, rgb_image):
-        """ตรวจจับด้วย YOLOv8"""
-        results = self.model(rgb_image, verbose=False)[0]
+        Z = depth / 1000.0
 
-        persons = []
-        doors = []
-
-        for box in results.boxes:
-            cls_id = int(box.cls[0])
-            cls_name = self.model.names[cls_id]
-            conf = float(box.conf[0])
-
-            x1, y1, x2, y2 = map(int, box.xyxy[0])
-            cx = (x1 + x2) // 2
-            cy = (y1 + y2) // 2
-
-            if cls_name == 'person' and conf > 0.4:
-                persons.append({'cx': cx, 'cy': cy, 'box': (x1, y1, x2, y2), 'conf': conf})
-            elif cls_name == 'door' and conf > 0.4:
-                doors.append({'cx': cx, 'cy': cy, 'box': (x1, y1, x2, y2), 'conf': conf})
-
-        return persons, doors
-
-    def detect_fallback(self, rgb_image):
-        """Fallback: ตรวจจับแบบง่ายโดยไม่ใช้ YOLO"""
-        h, w = rgb_image.shape[:2]
-        # จำลอง: ใช้ center เป็น person
-        persons = [{'cx': w // 2, 'cy': h // 2, 'box': (w//4, h//4, 3*w//4, 3*h//4), 'conf': 0.5}]
-        doors = []
-        return persons, doors
-
-    def analyze_behavior(self, rgb_image, box):
-        """วิเคราะห์พฤติกรรมของ person จากท่าทาง/ตำแหน่ง"""
-        x1, y1, x2, y2 = box
-        h = y2 - y1
-        w = x2 - x1
-
-        # วิเคราะห์จาก aspect ratio (อย่างง่าย)
-        if h == 0:
-            return "unknown"
-
-        aspect = h / w if w > 0 else 0
-
-        if aspect > 2.0:
-            behavior = "standing"
-        elif aspect > 1.0:
-            behavior = "walking"
-        else:
-            behavior = "sitting"
-
-        # ตรวจสอบการเคลื่อนไหว: เปรียบเทียบกับ frame ก่อน (ง่ายๆ)
-        img_h, img_w = rgb_image.shape[:2]
-        center_x = (x1 + x2) / 2
-
-        if center_x < img_w * 0.33:
-            behavior += " (moving left)"
-        elif center_x > img_w * 0.66:
-            behavior += " (moving right)"
-        else:
-            behavior += " (center)"
-
-        return behavior
-
-    def handle_detect(self, request, response):
-        """จัดการ service request"""
-        self.get_logger().info('Service called: detecting person and door...')
-
-        if self.latest_rgb is None or self.latest_depth is None:
-            response.person_detected = False
-            response.door_detected = False
-            response.status_message = 'No image data available yet'
-            self.get_logger().warn('No image data received yet')
-            return response
-
-        rgb = self.latest_rgb.copy()
-        depth = self.latest_depth.copy()
-
-        # ตรวจจับ
-        if self.use_ultralytics:
-            persons, doors = self.detect_with_yolo(rgb)
-        else:
-            persons, doors = self.detect_fallback(rgb)
-
-        # --- Person ---
-        if persons:
-            p = persons[0]  # เลือก person แรก (confidence สูงสุด)
-            X, Y, Z = self.pixel_to_3d(p['cx'], p['cy'], depth)
-
-            if X is not None:
-                response.person_detected = True
-                response.person_x = X
-                response.person_y = Y
-                response.person_z = Z
-                response.person_behavior = self.analyze_behavior(rgb, p['box'])
-                self.get_logger().info(
-                    f"Person detected at 3D: X={X:.3f}, Y={Y:.3f}, Z={Z:.3f}m | "
-                    f"Behavior: {response.person_behavior}"
-                )
-            else:
-                response.person_detected = False
-                response.person_behavior = "unknown"
-        else:
-            response.person_detected = False
-            response.person_behavior = "not detected"
-
-        # --- Door ---
-        if doors:
-            d = doors[0]
-            X, Y, Z = self.pixel_to_3d(d['cx'], d['cy'], depth)
-
-            if X is not None:
-                response.door_detected = True
-                response.door_x = X
-                response.door_y = Y
-                response.door_z = Z
-                self.get_logger().info(
-                    f"Door detected at 3D: X={X:.3f}, Y={Y:.3f}, Z={Z:.3f}m"
-                )
-            else:
-                response.door_detected = False
-        else:
-            response.door_detected = False
-
-        response.status_message = (
-            f"person={'yes' if response.person_detected else 'no'}, "
-            f"door={'yes' if response.door_detected else 'no'}"
+        X = (
+            (u - self.latest_cx)
+            * Z
+            / self.latest_fx
         )
 
-        # =========================================================================
-        # 🟢 เพิ่มโค้ดส่วนนี้ก่อนบรรทัด return response เพื่อวาดกรอบเช็คผลลัพธ์ย้อนหลัง
-        # =========================================================================
-        vis_img = rgb.copy()
+        Y = (
+            (v - self.latest_cy)
+            * Z
+            / self.latest_fy
+        )
 
-        # วาดกรอบ Person (ถ้าตรวจเจอ)
-        if response.person_detected and 'persons' in locals() and persons:
-            for p in persons:
-                x1, y1, x2, y2 = p['box']
-                # วาดกล่องสีเขียวหนา 2 พิกเซล
-                cv2.rectangle(vis_img, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                # แปะป้ายชื่อพฤติกรรม
-                label = f"Person: {response.person_behavior}"
-                cv2.putText(vis_img, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 2)
-
-        # วาดกรอบ Door (ถ้าตรวจเจอ)
-        if response.door_detected and 'doors' in locals() and doors:
-            for d in doors:
-                x1, y1, x2, y2 = d['box']
-                # วาดกล่องสีน้ำเงินหนา 2 พิกเซล
-                cv2.rectangle(vis_img, (x1, y1), (x2, y2), (255, 0, 0), 2)
-                # แปะป้ายบอกพิกัดลึก 3D
-                label = f"Door: Z={response.door_z:.2f}m"
-                cv2.putText(vis_img, label, (x1, y1 - 10), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 0, 0), 2)
+        return X, Y, Z
 
 
-        ros_image_msg = self.bridge.cv2_to_imgmsg(vis_img, encoding="bgr8")
-        self.image_pub.publish(ros_image_msg)
-
-        return response
-
+# =========================================================
+# MAIN
+# =========================================================
 
 def main(args=None):
+
     rclpy.init(args=args)
+
     node = DetectionServiceNode()
+
+    executor = MultiThreadedExecutor()
+
+    executor.add_node(node)
+
     try:
-        rclpy.spin(node)
+
+        executor.spin()
+
     except KeyboardInterrupt:
+
         pass
-    node.destroy_node()
-    rclpy.shutdown()
+
+    finally:
+
+        node.destroy_node()
+
+        rclpy.shutdown()
 
 
 if __name__ == '__main__':
+
     main()

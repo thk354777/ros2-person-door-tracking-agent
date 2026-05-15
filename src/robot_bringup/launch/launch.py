@@ -7,7 +7,7 @@ from launch_ros.actions import Node
 def generate_launch_description():
 
     # --- แก้ไขพิกัดพาธให้ชี้ไปที่ โฟลเดอร์ แทนชื่อไฟล์ .db3 เพื่อให้อ่าน metadata.yaml ---
-    bag_file_path = os.path.expanduser('/home/exclusin90/ros2_final/bag')
+    bag_file_path = os.path.expanduser('/home/aiebu29/ros2-person-door-tracking-agent/bag')
 
     # 1. เล่น bag file
     play_bag = ExecuteProcess(

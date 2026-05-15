@@ -65,9 +65,9 @@ class RobotClientNode(Node):
         self.current_x = msg.pose.pose.position.x
         self.current_y = msg.pose.pose.position.y
 
-        self.get_logger().info(
-            f'[ODOM] Position: x={self.current_x:.3f}, y={self.current_y:.3f}'
-        )
+        # self.get_logger().info(
+        #     f'[ODOM] Position: x={self.current_x:.3f}, y={self.current_y:.3f}'
+        # )
 
         # ตรวจสอบว่าควรเรียก service หรือไม่ (ทุก 0.3 เมตร)
         if self.last_service_x is None:
@@ -136,6 +136,13 @@ class RobotClientNode(Node):
                 f'Y={response.door_y:.3f}, Z={response.door_z:.3f} m'
             )
         else:
+
+            self.door_known = False
+
+            self.door_x = None
+            self.door_y = None
+            self.door_z = None
+
             self.get_logger().info('  Door: NOT DETECTED')
 
         self.get_logger().info('=' * 50)
@@ -150,7 +157,12 @@ class RobotClientNode(Node):
             if self.door_known:
                 # คำนวณระยะทางระหว่าง robot กับ door (ใน camera frame)
                 # door_z คือระยะตรงหน้า (Z axis ของกล้อง)
-                dist_to_door = self.door_z  # ระยะตรงในแนวกล้อง (เมตร)
+                # dist_to_door = self.door_z  # ระยะตรงในแนวกล้อง (เมตร)
+                dist_to_door = math.sqrt(
+                    self.door_x ** 2 +
+                    self.door_y ** 2 +
+                    self.door_z ** 2
+                )
                 self.get_logger().info(
                     f'[DISTANCE] Robot to Door: {dist_to_door:.3f} m '
                     f'(Door 3D: X={self.door_x:.3f}, Y={self.door_y:.3f}, Z={self.door_z:.3f})'
